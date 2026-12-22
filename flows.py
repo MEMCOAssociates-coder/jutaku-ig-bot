@@ -2,18 +2,18 @@
 State machines for the three JUTAKU DM flows.
 
   DM RENT  : ask monthly rent → rent-at-possession vs EMI → optional CTC
-             eligibility follow-up → end
+             eligibility follow-up → site visit booking → end
   DM SHARE : ask monthly rent per person + sharers → combined rent vs EMI
              → per-person share → end
   DM LOAN  : ask annual CTC → loan eligibility vs required loan → optional
-             rent-vs-EMI follow-up → end
+             rent-vs-EMI follow-up or site visit booking → end
 
 Rent and Share have a "no response → assume default" timeout fallback.
 Loan has no fallback — it waits indefinitely (matches source flowchart).
-Optional follow-up states (awaiting_ctc_followup, awaiting_rent_followup)
-are silently cleaned up after an extended timeout.
+Optional follow-up states are silently cleaned up after an extended timeout.
 """
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -29,6 +29,9 @@ from calculator import (
 DEFAULT_WAIT_MINUTES = 60
 DEFAULT_RENT         = 30_000
 DEFAULT_SHARERS      = 2
+
+# Regex to extract DD/MM/YY and HH:MM from a date-time reply
+_DT_RE = re.compile(r'(\d{1,2}/\d{1,2}/\d{2,4})\s+(\d{1,2}:\d{2})')
 
 
 # ── Session ───────────────────────────────────────────────────────────────────
@@ -73,10 +76,59 @@ BOT_DISCLOSURE = (
     "🤖 You're chatting with the JUTAKU automated assistant, not a person."
 )
 
-_SITE_VISIT_MSG = (
-    "📍 Book your exclusive visit to the JUTAKU Experience Centre, "
-    "Singhasandra, Bengaluru — reply 'Site Visit' or reach our team directly."
+# ── Shared site-visit messages ────────────────────────────────────────────────
+
+_SITE_VISIT_PROMPT = "🤖 To discuss down payment DM Site visit."
+
+_DATETIME_ASK = (
+    "🤖 Please Let us know your date and time you would like to visit with JUTAKU "
+    "in Following format date DD/MM/YY And time HH:MM (24 Hours format)."
 )
+
+_BROCHURE_OFFER = (
+    "🤖 We will be more than happy to get your contact as that would make it easier "
+    "for our sales team to send across our Brochure and other Details of the project"
+)
+
+
+def _booking_confirmation(date_str: str, time_str: str) -> str:
+    return (
+        f"🤖 Thank you for your Confirmation and your site visit has been booked for "
+        f"{date_str} At {time_str}. Looking Forward to see you soon and our sales team "
+        f"will more than happy to assist you. You can reach our sales team members "
+        f"anytime from morning 10AM TO 6PM On the following numbers.\n+91 **********"
+    )
+
+
+def _is_site_visit(text: str) -> bool:
+    t = text.lower()
+    return "site" in t or "visit" in t
+
+
+def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool:
+    """Handle awaiting_site_visit and awaiting_datetime states. Returns True if handled."""
+    if session.state == "awaiting_site_visit":
+        if _is_site_visit(text):
+            send(session.sender_id, _DATETIME_ASK)
+            session.state = "awaiting_datetime"
+            session.touch()
+        else:
+            send(session.sender_id, _SITE_VISIT_PROMPT)
+        return True
+
+    if session.state == "awaiting_datetime":
+        m = _DT_RE.search(text)
+        if m:
+            date_str, time_str = m.group(1), m.group(2)
+            send(session.sender_id, _booking_confirmation(date_str, time_str))
+            send(session.sender_id, _BROCHURE_OFFER)
+            end_session(session.sender_id, session.account_id)
+        else:
+            send(session.sender_id, _DATETIME_ASK)
+            session.touch()
+        return True
+
+    return False
 
 
 def disclose_once(session: Session, send: SendFn):
@@ -85,16 +137,15 @@ def disclose_once(session: Session, send: SendFn):
         session.disclosed = True
 
 
-def _is_site_visit(text: str) -> bool:
-    t = text.lower()
-    return "site" in t or "visit" in t
-
-
 # ====================================================================
 # DM RENT FLOW
 # ====================================================================
 
-_RENT_ASK = "What's your current monthly rent? (e.g. 25000)"
+_RENT_INITIAL = (
+    "🤖 You're chatting with the JUTAKU automated assistant, type your exact rent in "
+    "5-digit Numeric value to know how much part of your own house (JUTAKU) will be "
+    "covered by your existing wasted rent.\nExample: 25000"
+)
 
 _RENT_TIMEOUT_NOTE = (
     "No worries — I'll use a typical Bengaluru rent of ₹30,000 for your estimate:"
@@ -106,30 +157,45 @@ def _rent_main_messages(session: Session, monthly_rent: float, send: SendFn):
 
     send(
         session.sender_id,
-        f"📈 By possession in May 2029, your monthly rent is projected to be "
-        f"₹{r.rent_at_possession:,.0f}.\n\n"
-        f"JUTAKU's starting EMI is ₹{r.emi:,.0f}/month — your rent will already "
-        f"cover {r.coverage_pct:.0f}% of that from Day 1.",
+        f"🤖 Do you know your existing wasted rent which you would be giving to your "
+        f"landlord by Handover of JUTAKU (May 2029) would be "
+        f"Rs.{r.rent_till_possession:,.0f}",
     )
-
-    if r.breakeven_yr is not None:
-        send(
-            session.sender_id,
-            f"📅 Based on typical Bengaluru rent growth, your rent will surpass "
-            f"the EMI by Year {r.breakeven_yr} of ownership. After that, you're "
-            "effectively paying less than you would have paid in rent.",
-        )
 
     send(
         session.sender_id,
-        "💡 To check your home loan eligibility, reply with your annual CTC "
-        "(e.g. 1200000 for ₹12 lakhs/year).",
+        f"Congratulations your existing wasted rent will be "
+        f"Rs.{r.rent_at_possession:,.0f} by handover of JUTAKU and will cover your "
+        f"{r.coverage_pct:.1f}% of your EMI on first year of JUTAKU Handover "
+        f"Which will cover {r.loan_coverage_pct:.1f}% of your loan amount which is "
+        f"{r.home_ownership_pct:.1f}% of your home ownership in JUTAKU. "
+        f"Considering Bangalore standard rental increase of 10% and 7.6% Home loan "
+        f"interest rate.",
     )
 
-    send(session.sender_id, _SITE_VISIT_MSG)
+    send(session.sender_id, "🤖 To know your loan eligibility DM CTC.")
 
     session.data["monthly_rent"] = monthly_rent
     session.state = "awaiting_ctc_followup"
+    session.touch()
+
+
+def _rent_ctc_reply(session: Session, annual_ctc: float, send: SendFn):
+    chk = CtcEligibilityCheck(annual_ctc)
+    if chk.eligible:
+        send(
+            session.sender_id,
+            "🤖 Congratulations you are eligible for loan with your current CTC "
+            "(Based on your CIBIL score, final approval is subject to bank assessment.)",
+        )
+    else:
+        send(
+            session.sender_id,
+            f"🤖 Congratulations You are eligible for {chk.eligible_pct:.1f}% "
+            f"of Loan on JUTAKU Property value.",
+        )
+    send(session.sender_id, _SITE_VISIT_PROMPT)
+    session.state = "awaiting_site_visit"
     session.touch()
 
 
@@ -138,7 +204,7 @@ def handle_rent_reply(session: Session, text: str, numbers: list, send: SendFn):
 
     if session.state == "awaiting_first_reply":
         session.state = "awaiting_rent_amount"
-        send(session.sender_id, _RENT_ASK)
+        send(session.sender_id, _RENT_INITIAL)
         return
 
     if session.state == "awaiting_rent_amount":
@@ -150,33 +216,22 @@ def handle_rent_reply(session: Session, text: str, numbers: list, send: SendFn):
 
     if session.state == "awaiting_ctc_followup":
         if _is_site_visit(text):
-            send(session.sender_id, _SITE_VISIT_MSG)
-            end_session(session.sender_id, session.account_id)
+            send(session.sender_id, _SITE_VISIT_PROMPT)
+            session.state = "awaiting_site_visit"
+            session.touch()
             return
         if numbers:
-            annual_ctc = numbers[0]
-            chk = CtcEligibilityCheck(annual_ctc)
-            if chk.eligible:
-                send(
-                    session.sender_id,
-                    "✅ Based on your annual CTC, you are eligible for the full "
-                    "JUTAKU home loan. Your next step is a site visit — "
-                    + _SITE_VISIT_MSG,
-                )
-            else:
-                send(
-                    session.sender_id,
-                    f"Your CTC is about {chk.shortfall_pct:.0f}% short of the "
-                    "required threshold. If you have a co-applicant or additional "
-                    "income, the door is still open — " + _SITE_VISIT_MSG,
-                )
-            end_session(session.sender_id, session.account_id)
+            _rent_ctc_reply(session, numbers[0], send)
         else:
             send(
                 session.sender_id,
                 "Reply with your annual CTC to check eligibility (e.g. 1200000), "
                 "or reply 'Site Visit' to book a property visit.",
             )
+        return
+
+    if _handle_site_visit_states(session, text, send):
+        return
 
 
 def rent_timeout_fallback(session: Session, send: SendFn):
@@ -281,33 +336,26 @@ _LOAN_ASK = (
 def _loan_main_messages(session: Session, annual_ctc: float, send: SendFn):
     r = LoanAnalysis(annual_ctc)
 
-    send(
-        session.sender_id,
-        f"🏦 Based on your annual CTC, your indicative home loan eligibility "
-        f"is ₹{r.loan_eligible:,.0f}.\n\n"
-        f"The JUTAKU unit requires a loan of ₹{r.required:,.0f}.",
-    )
-
     if r.eligible:
         send(
             session.sender_id,
-            "✅ Your eligibility meets the required amount. Final approval is "
-            "subject to the bank's assessment — but you're on track!",
+            "🤖 Congratulations you are eligible for loan with your current CTC "
+            "(Based on your CIBIL score, final approval is subject to bank assessment.)",
         )
     else:
         send(
             session.sender_id,
-            f"⚠️ Your eligibility is ₹{r.shortfall:,.0f} short of the required "
-            "amount. A co-applicant or a higher down payment may bridge the gap.",
+            f"🤖 Congratulations You are eligible for {r.eligible_pct:.1f}% "
+            f"of Loan on JUTAKU Property value.",
         )
+
+    send(session.sender_id, _SITE_VISIT_PROMPT)
 
     send(
         session.sender_id,
         "📊 Curious how your current rent compares to the JUTAKU EMI? "
         "Reply with your monthly rent.",
     )
-
-    send(session.sender_id, _SITE_VISIT_MSG)
 
     session.data["annual_ctc"] = annual_ctc
     session.state = "awaiting_rent_followup"
@@ -331,8 +379,9 @@ def handle_loan_reply(session: Session, text: str, numbers: list, send: SendFn):
 
     if session.state == "awaiting_rent_followup":
         if _is_site_visit(text):
-            send(session.sender_id, _SITE_VISIT_MSG)
-            end_session(session.sender_id, session.account_id)
+            send(session.sender_id, _DATETIME_ASK)
+            session.state = "awaiting_datetime"
+            session.touch()
             return
         if numbers:
             monthly_rent = numbers[0]
@@ -355,13 +404,18 @@ def handle_loan_reply(session: Session, text: str, numbers: list, send: SendFn):
                     "ownership costs you less than renting would."
                 )
             send(session.sender_id, msg)
-            end_session(session.sender_id, session.account_id)
+            session.state = "awaiting_site_visit"
+            session.touch()
         else:
             send(
                 session.sender_id,
                 "Reply with your monthly rent to compare (e.g. 25000), "
                 "or reply 'Site Visit' to book a property visit.",
             )
+        return
+
+    if _handle_site_visit_states(session, text, send):
+        return
 
 
 def loan_timeout_fallback(session: Session, send: SendFn):
@@ -390,7 +444,12 @@ _ACTIVE_WAIT_STATES = {
 }
 
 # Optional follow-up states — cleaned up silently after an extended timeout.
-_FOLLOWUP_STATES = {"awaiting_ctc_followup", "awaiting_rent_followup"}
+_FOLLOWUP_STATES = {
+    "awaiting_ctc_followup",
+    "awaiting_rent_followup",
+    "awaiting_site_visit",
+    "awaiting_datetime",
+}
 
 
 def check_timeouts(send_for: Callable[[str], SendFn],

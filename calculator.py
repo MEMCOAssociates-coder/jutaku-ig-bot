@@ -7,6 +7,7 @@ Callers receive result objects; no rates, multipliers, or intermediate
 values leak into the user-facing message layer.
 """
 
+import re
 from datetime import date
 
 
@@ -46,6 +47,18 @@ def _rent_at_possession(monthly_rent: float) -> float:
     return monthly_rent * (1 + _HIKE_RATE) ** hike_cycles
 
 
+def _rent_till_possession(monthly_rent: float) -> float:
+    """Total rent paid to landlord from today until possession (C9 in Calculator sheet)."""
+    m = _months_to_possession()
+    total, elapsed, block = 0.0, 0, 0
+    while elapsed < m:
+        block_months = min(_HIKE_CYCLE_MONTHS, m - elapsed)
+        total += monthly_rent * (1 + _HIKE_RATE) ** block * block_months
+        elapsed += block_months
+        block += 1
+    return round(total)
+
+
 def _breakeven_year(monthly_rent: float, flow: str) -> int:
     """Year after possession (1-indexed) when projected rent overtakes the EMI."""
     emi = _EMI_RENT if flow == "RENT" else _EMI_LOAN
@@ -83,6 +96,7 @@ class RentAnalysis:
     def __init__(self, monthly_rent: float):
         self.monthly_rent = monthly_rent
         self.rent_at_possession = _rent_at_possession(monthly_rent)
+        self.rent_till_possession = _rent_till_possession(monthly_rent)
         self.emi = _EMI_RENT
         self.coverage_pct = self.rent_at_possession / self.emi * 100
         self.monthly_gap = max(self.emi - self.rent_at_possession, 0)
@@ -91,6 +105,11 @@ class RentAnalysis:
             if self.coverage_pct < 100
             else None
         )
+        # 2B4: annual rent at possession as % of required loan (decimal → × 100 for display)
+        _loan_cov_decimal = self.rent_at_possession * 12 / _REQUIRED_LOAN
+        self.loan_coverage_pct = round(_loan_cov_decimal * 100, 1)
+        # 2B5 = 80 × 2B4 (where 2B4 is the decimal fraction)
+        self.home_ownership_pct = round(80 * _loan_cov_decimal, 1)
 
 
 class CtcEligibilityCheck:
@@ -107,6 +126,8 @@ class CtcEligibilityCheck:
             max(ctc_needed - annual_ctc, 0) / annual_ctc * 100
             if annual_ctc > 0 else 0
         )
+        # % of required JUTAKU loan eligible for (3B1 for Option B message)
+        self.eligible_pct = round(self.loan_eligible / _REQUIRED_LOAN * 100, 1)
 
 
 class LoanAnalysis:
@@ -120,6 +141,8 @@ class LoanAnalysis:
         self.required = _REQUIRED_LOAN
         self.eligible = self.loan_eligible >= _REQUIRED_LOAN
         self.shortfall = max(_REQUIRED_LOAN - self.loan_eligible, 0)
+        # % of required JUTAKU loan eligible for (3B1 for Option B message)
+        self.eligible_pct = round(self.loan_eligible / _REQUIRED_LOAN * 100, 1)
 
 
 class RentVsEmiAnalysis:
