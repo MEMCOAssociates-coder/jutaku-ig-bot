@@ -1,56 +1,52 @@
 """
-State machines for the three JUTAKU DM flows, built to match the
-"JUTAKU — DM Rent & DM Share Flows" diagram node-for-node:
+State machines for the three JUTAKU DM flows.
 
-  DM RENT FLOW  : DM Sent -> Did they reply? -> Ask exact rent ->
-                  Rent(X) received? -> compute -> branch vs 36,827 -> end
-  DM SHARE FLOW : DM Sent -> Did they reply? -> Ask X & Y ->
-                  X&Y received? -> compute -> branch vs 36,827 ->
-                  final per-person share -> end
-  DM LOAN FLOW  : DM Sent -> Did they reply? -> Ask take-home ->
-                  Take-home received? -> 44% vs 36,827 -> eligible? -> end
+  DM RENT  : ask monthly rent → rent-at-possession vs EMI → optional CTC
+             eligibility follow-up → end
+  DM SHARE : ask monthly rent per person + sharers → combined rent vs EMI
+             → per-person share → end
+  DM LOAN  : ask annual CTC → loan eligibility vs required loan → optional
+             rent-vs-EMI follow-up → end
 
-Only Rent and Share have a "no response -> assume a default and carry on"
-fallback in the diagram. Loan has none — it just keeps waiting, so this
-code never force-progresses a loan conversation.
+Rent and Share have a "no response → assume default" timeout fallback.
+Loan has no fallback — it waits indefinitely (matches source flowchart).
+Optional follow-up states (awaiting_ctc_followup, awaiting_rent_followup)
+are silently cleaned up after an extended timeout.
 """
 
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from calculator import calculate_rent, calculate_share, calculate_loan
+from calculator import (
+    RentAnalysis,
+    CtcEligibilityCheck,
+    LoanAnalysis,
+    RentVsEmiAnalysis,
+    ShareAnalysis,
+)
 
-BENCHMARK = 36827
-DEFAULT_RENT = 30000
-DEFAULT_SHARERS = 2
-
-# How long to wait for a reply before the "no response" fallback fires.
-# The diagram just says "No response -> assume general rent" without a
-# number attached, so this is the one knob you'll want to tune for your
-# actual audience. Configurable via WAIT_MINUTES in app.py / .env.
 DEFAULT_WAIT_MINUTES = 60
+DEFAULT_RENT         = 30_000
+DEFAULT_SHARERS      = 2
 
 
-# ---------------------------------------------------------------- session --
+# ── Session ───────────────────────────────────────────────────────────────────
+
 @dataclass
 class Session:
-    sender_id: str
-    flow: str  # "rent" | "share" | "loan"
-    state: str  # see STATES per flow below
-    account_id: str = ""  # the Instagram account (IG business ID) the conversation is on
-    data: dict = field(default_factory=dict)
+    sender_id:   str
+    flow:        str           # "rent" | "share" | "loan"
+    state:       str
+    account_id:  str = ""
+    data:        dict = field(default_factory=dict)
     last_update: float = field(default_factory=time.time)
-    disclosed: bool = False
+    disclosed:   bool = False
 
     def touch(self):
         self.last_update = time.time()
 
 
-# In-memory store: (account_id, sender_id) -> Session. One conversation per
-# person per Instagram account — the same customer messaging both accounts
-# gets two separate conversations. Swap for Redis/a DB in production (see
-# README) so state survives restarts and works across many workers.
 SESSIONS: dict[tuple, Session] = {}
 
 
@@ -59,9 +55,8 @@ def get_session(sender_id: str, account_id: str = "") -> Optional[Session]:
 
 
 def start_session(sender_id: str, flow: str, account_id: str = "") -> Session:
-    """Call this the moment the opening 'DM Sent' message goes out, to
-    begin tracking the 'Did they reply?' timer for that lead."""
-    s = Session(sender_id=sender_id, flow=flow, state="awaiting_first_reply", account_id=account_id)
+    s = Session(sender_id=sender_id, flow=flow, state="awaiting_first_reply",
+                account_id=account_id)
     SESSIONS[(account_id, sender_id)] = s
     return s
 
@@ -70,11 +65,17 @@ def end_session(sender_id: str, account_id: str = ""):
     SESSIONS.pop((account_id, sender_id), None)
 
 
-# ------------------------------------------------------------- messaging --
-SendFn = Callable[[str, str], None]  # (sender_id, text) -> None
+# ── Messaging helpers ─────────────────────────────────────────────────────────
+
+SendFn = Callable[[str, str], None]
 
 BOT_DISCLOSURE = (
     "🤖 You're chatting with the JUTAKU automated assistant, not a person."
+)
+
+_SITE_VISIT_MSG = (
+    "📍 Book your exclusive visit to the JUTAKU Experience Centre, "
+    "Singhasandra, Bengaluru — reply 'Site Visit' or reach our team directly."
 )
 
 
@@ -84,136 +85,161 @@ def disclose_once(session: Session, send: SendFn):
         session.disclosed = True
 
 
+def _is_site_visit(text: str) -> bool:
+    t = text.lower()
+    return "site" in t or "visit" in t
+
+
 # ====================================================================
 # DM RENT FLOW
 # ====================================================================
 
-RENT_ASK_EXACT = "Type your exact rent to know the exact value 🙂"
+_RENT_ASK = "What's your current monthly rent? (e.g. 25000)"
 
-RENT_NO_RESPONSE_NOTE = (
+_RENT_TIMEOUT_NOTE = (
     "No worries — I'll use a typical Bengaluru rent of ₹30,000 for your estimate:"
 )
 
 
-def _rent_year_by_year(x: float, x_hat: float) -> str:
-    return (
-        "📈 Do you know how your rent increases year on year?\n"
-        "Bengaluru rent rises ~10% every year — here's yours, year by year, "
-        "till May 2029:\n"
-        f"• Today: ₹{x:,.0f}\n"
-        f"• Next year: ₹{x * 1.1:,.0f}\n"
-        f"• By possession (May 2029): ₹{x:,.0f} × 1.1 × 1.1 = ₹{x_hat:,.0f}\n\n"
-        "This will be your rent by 2029."
+def _rent_main_messages(session: Session, monthly_rent: float, send: SendFn):
+    r = RentAnalysis(monthly_rent)
+
+    send(
+        session.sender_id,
+        f"📈 By possession in May 2029, your monthly rent is projected to be "
+        f"₹{r.rent_at_possession:,.0f}.\n\n"
+        f"JUTAKU's starting EMI is ₹{r.emi:,.0f}/month — your rent will already "
+        f"cover {r.coverage_pct:.0f}% of that from Day 1.",
     )
 
+    if r.breakeven_yr is not None:
+        send(
+            session.sender_id,
+            f"📅 Based on typical Bengaluru rent growth, your rent will surpass "
+            f"the EMI by Year {r.breakeven_yr} of ownership. After that, you're "
+            "effectively paying less than you would have paid in rent.",
+        )
 
-def _rent_outcome(x_hat: float) -> str:
-    if x_hat > BENCHMARK:
-        return (
-            '💰 "Save the Difference. Own Your Home."\n'
-            "Rent builds your advance amount — enjoy a lower EMI and save "
-            "the monthly difference."
-        )
-    if x_hat == BENCHMARK:
-        return (
-            '🏠 "No Extra Burden. Just Ownership."\n'
-            "Rent paid becomes your advance — move to ownership, no added "
-            "monthly difference."
-        )
-    return (
-        '🏡 "Pay a Little Extra. Own Your Home."\n'
-        "Rent paid until possession contributes to ownership — pay just "
-        "the difference between rent & EMI."
+    send(
+        session.sender_id,
+        "💡 To check your home loan eligibility, reply with your annual CTC "
+        "(e.g. 1200000 for ₹12 lakhs/year).",
     )
 
+    send(session.sender_id, _SITE_VISIT_MSG)
 
-def _finish_rent(session: Session, x: float, send: SendFn):
-    result = calculate_rent(x)
-    send(session.sender_id, _rent_year_by_year(x, result.x_hat))
-    send(session.sender_id, _rent_outcome(result.x_hat))
-    end_session(session.sender_id, session.account_id)
+    session.data["monthly_rent"] = monthly_rent
+    session.state = "awaiting_ctc_followup"
+    session.touch()
 
 
 def handle_rent_reply(session: Session, text: str, numbers: list, send: SendFn):
-    """Any inbound message while a rent session is open."""
     session.touch()
 
     if session.state == "awaiting_first_reply":
-        # "Did they reply?" -> Yes -> ask for exact rent
         session.state = "awaiting_rent_amount"
-        send(session.sender_id, RENT_ASK_EXACT)
+        send(session.sender_id, _RENT_ASK)
         return
 
     if session.state == "awaiting_rent_amount":
         if numbers:
-            _finish_rent(session, numbers[0], send)
+            _rent_main_messages(session, numbers[0], send)
         else:
             send(session.sender_id, "What's the number? e.g. 25000")
+        return
+
+    if session.state == "awaiting_ctc_followup":
+        if _is_site_visit(text):
+            send(session.sender_id, _SITE_VISIT_MSG)
+            end_session(session.sender_id, session.account_id)
+            return
+        if numbers:
+            annual_ctc = numbers[0]
+            chk = CtcEligibilityCheck(annual_ctc)
+            if chk.eligible:
+                send(
+                    session.sender_id,
+                    "✅ Based on your annual CTC, you are eligible for the full "
+                    "JUTAKU home loan. Your next step is a site visit — "
+                    + _SITE_VISIT_MSG,
+                )
+            else:
+                send(
+                    session.sender_id,
+                    f"Your CTC is about {chk.shortfall_pct:.0f}% short of the "
+                    "required threshold. If you have a co-applicant or additional "
+                    "income, the door is still open — " + _SITE_VISIT_MSG,
+                )
+            end_session(session.sender_id, session.account_id)
+        else:
+            send(
+                session.sender_id,
+                "Reply with your annual CTC to check eligibility (e.g. 1200000), "
+                "or reply 'Site Visit' to book a property visit.",
+            )
 
 
 def rent_timeout_fallback(session: Session, send: SendFn):
-    """'No response -> Assume general rent X = 30,000' from the diagram.
-    Fires from either waiting state once DEFAULT_WAIT_MINUTES has passed."""
-    send(session.sender_id, RENT_NO_RESPONSE_NOTE)
-    _finish_rent(session, DEFAULT_RENT, send)
+    send(session.sender_id, _RENT_TIMEOUT_NOTE)
+    _rent_main_messages(session, DEFAULT_RENT, send)
 
 
 # ====================================================================
 # DM SHARE FLOW
 # ====================================================================
 
-SHARE_ASK_XY = (
-    "How many people are you sharing with (Y)? What's your monthly rent (X)? "
-    "You can send both numbers, e.g. \"25000, 2\"."
+_SHARE_ASK = (
+    "How many people are sharing (Y), and what's each person's monthly "
+    "rent (X)? Send both numbers — e.g. \"25000, 2\"."
 )
 
-SHARE_NO_RESPONSE_NOTE = (
+_SHARE_TIMEOUT_NOTE = (
     "No worries — I'll use a typical shared setup (₹30,000 rent, 2 sharers) "
     "for your estimate:"
 )
 
 
-def _share_year_by_year(x: float, y: float, x_hat: float) -> str:
-    return (
-        "📈 Do you know how your shared rent increases year on year?\n"
-        "Bengaluru rent rises ~10% every year — here's your household's "
-        "combined rent, year by year, till May 2029:\n"
-        f"• Today: ₹{x * y:,.0f}\n"
-        f"• Next year: ₹{x * y * 1.1:,.0f}\n"
-        f"• By possession (May 2029): ₹{x:,.0f} × {y:g} × 1.1 × 1.1 = ₹{x_hat:,.0f}\n\n"
-        "This will be your household's rent by 2029."
-    )
-
-
-def _share_outcome(x_hat: float) -> str:
-    if x_hat > BENCHMARK:
+def _share_outcome_msg(r: ShareAnalysis) -> str:
+    pct = r.coverage_pct
+    if pct > 100.1:
         return (
             '💰 "Save the Difference. Own It Together."\n'
-            "Combined rent builds your advance — lower EMI, savings split "
-            "across the household."
+            f"Your combined household rent exceeds the JUTAKU EMI — the monthly "
+            f"surplus can go straight to savings, split {r.sharers:g} ways."
         )
-    if x_hat == BENCHMARK:
+    if pct >= 99.9:
         return (
             '🏠 "No Extra Burden. Just Ownership."\n'
-            "Combined rent becomes your advance — move to ownership, no "
-            "added difference, shared by all."
+            "Your combined rent matches the JUTAKU EMI — no extra spend, just "
+            "an asset instead of rent receipts, shared by all."
         )
     return (
         '🏡 "Pay a Little Extra. Own It Together."\n'
-        "Combined rent until possession contributes to ownership — pay "
-        "just the difference, split between sharers."
+        f"Chip in just the difference between your combined rent and the EMI — "
+        f"split {r.sharers:g} ways, it's manageable."
     )
 
 
-def _finish_share(session: Session, x: float, y: float, send: SendFn):
-    result = calculate_share(x, y)
-    send(session.sender_id, _share_year_by_year(x, y, result.x_hat))
-    send(session.sender_id, _share_outcome(result.x_hat))
+def _finish_share(session: Session, rent_per_person: float, sharers: float,
+                  send: SendFn):
+    r = ShareAnalysis(rent_per_person, sharers)
+
     send(
         session.sender_id,
-        f"👤 Final — His/Her Share = ₹{result.final_share:,.0f}\n"
-        "What each flatmate individually puts toward ownership.",
+        f"📈 By possession in May 2029, your combined household rent is projected "
+        f"to reach ₹{r.combined_at_possession:,.0f}/month.\n\n"
+        f"JUTAKU's starting EMI is ₹{r.emi:,.0f}/month — your combined rent "
+        f"covers {r.coverage_pct:.0f}% of that from Day 1.",
     )
+
+    send(session.sender_id, _share_outcome_msg(r))
+
+    send(
+        session.sender_id,
+        f"👤 Each person's share of the JUTAKU EMI: "
+        f"₹{r.per_person_emi:,.0f}/month.",
+    )
+
     end_session(session.sender_id, session.account_id)
 
 
@@ -222,7 +248,7 @@ def handle_share_reply(session: Session, text: str, numbers: list, send: SendFn)
 
     if session.state == "awaiting_first_reply":
         session.state = "awaiting_xy"
-        send(session.sender_id, SHARE_ASK_XY)
+        send(session.sender_id, _SHARE_ASK)
         return
 
     if session.state == "awaiting_xy":
@@ -232,13 +258,13 @@ def handle_share_reply(session: Session, text: str, numbers: list, send: SendFn)
             x, y = pending[0], pending[1]
             _finish_share(session, x, y, send)
         elif len(pending) == 1:
-            send(session.sender_id, "Got it. And how many people are sharing (Y)?")
+            send(session.sender_id, "Got it. And how many people are sharing?")
         else:
-            send(session.sender_id, SHARE_ASK_XY)
+            send(session.sender_id, _SHARE_ASK)
 
 
 def share_timeout_fallback(session: Session, send: SendFn):
-    send(session.sender_id, SHARE_NO_RESPONSE_NOTE)
+    send(session.sender_id, _SHARE_TIMEOUT_NOTE)
     _finish_share(session, DEFAULT_RENT, DEFAULT_SHARERS, send)
 
 
@@ -246,90 +272,138 @@ def share_timeout_fallback(session: Session, send: SendFn):
 # DM LOAN FLOW
 # ====================================================================
 
-LOAN_ASK_TAKEHOME = (
-    "Want to know your loan eligibility? Share your monthly take-home 💼"
-)
-
-LOAN_ELIGIBLE_MSG = (
-    "🎉 YES — Eligible! Congratulations!\n"
-    "You're on track for ownership. Let's book your exclusive site visit:\n"
-    "📍 JUTAKU Experience Centre, Singhasandra, Bengaluru"
-)
-
-LOAN_NOT_ELIGIBLE_MSG = (
-    "↩️ NOT YET ELIGIBLE — but the journey doesn't end here.\n"
-    "Explore alternative ownership plans (Own 500 sq.ft / Experience "
-    "50,000 sq.ft) and book a site visit to see your options."
+_LOAN_ASK = (
+    "To calculate your home loan eligibility, share your annual CTC 💼\n"
+    "(e.g. 1200000 for ₹12 lakhs/year)"
 )
 
 
-def _finish_loan(session: Session, take_home: float, send: SendFn):
-    result = calculate_loan(take_home)
+def _loan_main_messages(session: Session, annual_ctc: float, send: SendFn):
+    r = LoanAnalysis(annual_ctc)
+
     send(
         session.sender_id,
-        f"44% of your monthly take-home is ₹{result.eligible_amount:,.0f}.",
+        f"🏦 Based on your annual CTC, your indicative home loan eligibility "
+        f"is ₹{r.loan_eligible:,.0f}.\n\n"
+        f"The JUTAKU unit requires a loan of ₹{r.required:,.0f}.",
     )
+
+    if r.eligible:
+        send(
+            session.sender_id,
+            "✅ Your eligibility meets the required amount. Final approval is "
+            "subject to the bank's assessment — but you're on track!",
+        )
+    else:
+        send(
+            session.sender_id,
+            f"⚠️ Your eligibility is ₹{r.shortfall:,.0f} short of the required "
+            "amount. A co-applicant or a higher down payment may bridge the gap.",
+        )
+
     send(
         session.sender_id,
-        LOAN_ELIGIBLE_MSG if result.meets_benchmark else LOAN_NOT_ELIGIBLE_MSG,
+        "📊 Curious how your current rent compares to the JUTAKU EMI? "
+        "Reply with your monthly rent.",
     )
-    end_session(session.sender_id, session.account_id)
+
+    send(session.sender_id, _SITE_VISIT_MSG)
+
+    session.data["annual_ctc"] = annual_ctc
+    session.state = "awaiting_rent_followup"
+    session.touch()
 
 
 def handle_loan_reply(session: Session, text: str, numbers: list, send: SendFn):
     session.touch()
 
     if session.state == "awaiting_first_reply":
-        # "Did they reply?" -> Yes -> ask for take-home
-        session.state = "awaiting_takehome"
-        send(session.sender_id, LOAN_ASK_TAKEHOME)
+        session.state = "awaiting_ctc"
+        send(session.sender_id, _LOAN_ASK)
         return
 
-    if session.state == "awaiting_takehome":
+    if session.state == "awaiting_ctc":
         if numbers:
-            _finish_loan(session, numbers[0], send)
+            _loan_main_messages(session, numbers[0], send)
         else:
-            send(session.sender_id, "What's the number? e.g. 90000")
-    # NOTE: no timeout fallback for loan — the diagram shows "No input ->
-    # waits" / "No reply -> waits" with no auto-default, so the session is
-    # simply left open until the person answers. See loan_timeout_fallback.
+            send(session.sender_id, "What's the number? e.g. 1200000 for ₹12 lakhs/year")
+        return
+
+    if session.state == "awaiting_rent_followup":
+        if _is_site_visit(text):
+            send(session.sender_id, _SITE_VISIT_MSG)
+            end_session(session.sender_id, session.account_id)
+            return
+        if numbers:
+            monthly_rent = numbers[0]
+            rv = RentVsEmiAnalysis(monthly_rent)
+
+            msg = (
+                f"📈 By possession, your monthly rent will cover "
+                f"{rv.coverage_pct:.0f}% of the JUTAKU EMI.\n\n"
+            )
+            if rv.breakeven_yr is not None:
+                msg += (
+                    f"The monthly gap is ₹{rv.monthly_gap:,.0f} — this narrows "
+                    "each year as your rent grows. Based on typical Bengaluru "
+                    f"trends, your rent will overtake the EMI by "
+                    f"Year {rv.breakeven_yr} of ownership."
+                )
+            else:
+                msg += (
+                    "Your rent will already exceed the EMI from Day 1 — "
+                    "ownership costs you less than renting would."
+                )
+            send(session.sender_id, msg)
+            end_session(session.sender_id, session.account_id)
+        else:
+            send(
+                session.sender_id,
+                "Reply with your monthly rent to compare (e.g. 25000), "
+                "or reply 'Site Visit' to book a property visit.",
+            )
 
 
 def loan_timeout_fallback(session: Session, send: SendFn):
-    """Per the diagram, loan has no fallback default — it just waits.
-    This function intentionally does nothing but exists so the scheduler
-    has one consistent interface across all three flows; it's a no-op
-    placeholder in case you later want a gentle nudge message here."""
+    # Loan has no fallback — the session just keeps waiting (per source diagram).
     pass
 
 
-# ---------------------------------------------------------- dispatch table --
-HANDLERS = {
-    "rent": handle_rent_reply,
+# ── Dispatch tables ───────────────────────────────────────────────────────────
+
+HANDLERS: dict[str, Callable] = {
+    "rent":  handle_rent_reply,
     "share": handle_share_reply,
-    "loan": handle_loan_reply,
+    "loan":  handle_loan_reply,
 }
 
-TIMEOUT_HANDLERS = {
-    "rent": rent_timeout_fallback,
+TIMEOUT_HANDLERS: dict[str, Callable] = {
+    "rent":  rent_timeout_fallback,
     "share": share_timeout_fallback,
-    "loan": loan_timeout_fallback,
+    "loan":  loan_timeout_fallback,
 }
 
+# States where the bot is mid-qualification and needs the fallback to fire.
+_ACTIVE_WAIT_STATES = {
+    "rent":  {"awaiting_first_reply", "awaiting_rent_amount"},
+    "share": {"awaiting_first_reply", "awaiting_xy"},
+}
 
-def check_timeouts(send_for: Callable[[str], SendFn], wait_minutes: float = DEFAULT_WAIT_MINUTES):
-    """Call this periodically (see app.py's scheduler). Finds every session
-    that's been waiting longer than wait_minutes and fires that flow's
-    'no response' behaviour, exactly matching the diagram's timeout
-    branches. send_for(account_id) gives the send function for the
-    Instagram account the conversation is on, so the reply comes from it."""
-    cutoff = time.time() - wait_minutes * 60
-    stale = [
-        s
-        for s in list(SESSIONS.values())
-        if s.flow in ("rent", "share")  # loan has no timeout fallback — see above
-        and s.state in ("awaiting_first_reply", "awaiting_rent_amount", "awaiting_xy")
-        and s.last_update < cutoff
-    ]
-    for session in stale:
-        TIMEOUT_HANDLERS[session.flow](session, send_for(session.account_id))
+# Optional follow-up states — cleaned up silently after an extended timeout.
+_FOLLOWUP_STATES = {"awaiting_ctc_followup", "awaiting_rent_followup"}
+
+
+def check_timeouts(send_for: Callable[[str], SendFn],
+                   wait_minutes: float = DEFAULT_WAIT_MINUTES):
+    cutoff         = time.time() - wait_minutes * 60
+    cutoff_followup = time.time() - wait_minutes * 60 * 24   # 24× for follow-ups
+
+    for session in list(SESSIONS.values()):
+        if (session.flow in _ACTIVE_WAIT_STATES
+                and session.state in _ACTIVE_WAIT_STATES[session.flow]
+                and session.last_update < cutoff):
+            TIMEOUT_HANDLERS[session.flow](session, send_for(session.account_id))
+
+        elif (session.state in _FOLLOWUP_STATES
+              and session.last_update < cutoff_followup):
+            end_session(session.sender_id, session.account_id)

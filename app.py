@@ -90,7 +90,7 @@ def detect_flow(text: str):
         return "rent"
     if "share" in t:
         return "share"
-    if "loan" in t:
+    if "loan" in t or "ctc" in t:
         return "loan"
     return None
 
@@ -267,7 +267,7 @@ def _route(account_id: str, sender_id: str, text: str, send):
             session.state = {
                 "rent": "awaiting_rent_amount",
                 "share": "awaiting_xy",
-                "loan": "awaiting_takehome",
+                "loan": "awaiting_ctc",
             }[flow]
             HANDLERS[flow](session, text, numbers, send)
         else:
