@@ -194,6 +194,7 @@ def _rent_ctc_reply(session: Session, annual_ctc: float, send: SendFn):
             f"🤖 Congratulations You are eligible for {chk.eligible_pct:.1f}% "
             f"of Loan on JUTAKU Property value.",
         )
+
     send(session.sender_id, _SITE_VISIT_PROMPT)
     session.state = "awaiting_site_visit"
     session.touch()
