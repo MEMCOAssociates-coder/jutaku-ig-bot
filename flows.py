@@ -132,18 +132,8 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             send(session.sender_id, _BROCHURE_OFFER)
             session.data["visit_date"] = date_str
             session.data["visit_time"] = time_str
-            # Register immediately using sender_id as placeholder so the CRM
-            # always gets the booking even if the customer never replies.
-            _name = session.data.get("sender_name", "Instagram DM")
-            _result = crm.book_site_visit(
-                "XXXXXXXXXX",
-                date_str,
-                time_str,
-                session.flow,
-                session.sender_id,
-                name=_name,
-            )
-            session.data["crm_booking_id"] = _result.get("_booking_id")
+            # Don't book yet — wait for real phone. If 24h timeout fires
+            # without a phone, check_timeouts will book with XXXXXXXXXX.
             session.state = "awaiting_contact"
             session.touch()
         else:
@@ -513,4 +503,16 @@ def check_timeouts(send_for: Callable[[str], SendFn],
 
         elif (session.state in _FOLLOWUP_STATES
               and session.last_update < cutoff_followup):
+            # Customer never sent phone after booking — register with placeholder
+            if (session.state == "awaiting_contact"
+                    and "visit_date" in session.data
+                    and "visit_time" in session.data):
+                crm.book_site_visit(
+                    "XXXXXXXXXX",
+                    session.data["visit_date"],
+                    session.data["visit_time"],
+                    session.flow,
+                    session.sender_id,
+                    name=session.data.get("sender_name", "Instagram DM"),
+                )
             end_session(session.sender_id, session.account_id)
