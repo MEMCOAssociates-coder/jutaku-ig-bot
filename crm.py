@@ -50,8 +50,17 @@ def _time_to_mins(t: str) -> int:
     return h * 60 + m
 
 
+def _slot_time(s: dict) -> str | None:
+    """Extract slot start time from a slot dict, trying common field names."""
+    for key in ("slot_start", "startTime", "start_time", "time", "start"):
+        v = s.get(key)
+        if v:
+            return str(v)
+    return None
+
+
 def _available_slots(visit_date: date) -> list[str]:
-    """Return non-full slot_start times for visit_date, or [] on error."""
+    """Return non-full slot start times for visit_date, or [] on error."""
     date_iso = visit_date.strftime("%Y-%m-%d")
     try:
         resp = requests.get(
@@ -60,11 +69,15 @@ def _available_slots(visit_date: date) -> list[str]:
             timeout=_TIMEOUT,
         )
         data = resp.json()
+        log.debug("CRM visit-slots raw: %s", data)
         slots = []
         for day in data.get("days", []):
             for s in day.get("slots", []):
-                if not s.get("is_full", False) and s.get("available", 0) > 0:
-                    slots.append(s["slot_start"])
+                if s.get("is_full", False):
+                    continue
+                t = _slot_time(s)
+                if t:
+                    slots.append(t)
         if not slots:
             # Also try slot-availability endpoint as fallback
             resp2 = requests.get(
@@ -72,12 +85,18 @@ def _available_slots(visit_date: date) -> list[str]:
                 timeout=_TIMEOUT,
             )
             data2 = resp2.json()
+            log.debug("CRM slot-availability raw: %s", data2)
             target_idx = _day_index(visit_date)
             for day in data2.get("days", []):
                 if day.get("day_index") == target_idx:
                     for s in day.get("slots", []):
                         if not s.get("is_full", False):
-                            slots.append(s["slot_start"])
+                            t = _slot_time(s)
+                            if t:
+                                slots.append(t)
+        if not slots:
+            # Log the raw response so we can see the actual structure
+            log.warning("CRM: no usable slots found for %s — raw: %s", date_iso, data)
         return slots
     except Exception as exc:
         log.error("CRM _available_slots error: %s", exc)
