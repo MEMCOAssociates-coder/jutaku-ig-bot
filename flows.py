@@ -23,7 +23,6 @@ from calculator import (
     CtcEligibilityCheck,
     LoanAnalysis,
     RentVsEmiAnalysis,
-    ShareAnalysis,
 )
 
 DEFAULT_WAIT_MINUTES = 60
@@ -258,84 +257,85 @@ def rent_timeout_fallback(session: Session, send: SendFn):
 # DM SHARE FLOW
 # ====================================================================
 
-_SHARE_ASK = (
-    "How many people are sharing (Y), and what's each person's monthly "
-    "rent (X)? Send both numbers — e.g. \"25000, 2\"."
+_SHARE_INITIAL = (
+    "🤖 Enter your total monthly apartment rent in a 5-digit numeric value.\n"
+    "We will split the rent equally between you and your roommate and show you:\n"
+    "👤 Your 50% rent contribution.\n"
+    "🤝 Your roommate's 50% contribution.\n"
+    "🏠 How your share of the rent can contribute towards your JUTAKU home loan "
+    "EMI and your existing wasted rent."
 )
 
 _SHARE_TIMEOUT_NOTE = (
-    "No worries — I'll use a typical shared setup (₹30,000 rent, 2 sharers) "
-    "for your estimate:"
+    "No worries — I'll use a typical shared apartment rent (₹30,000/month) "
+    "as an example:"
 )
 
 
-def _share_outcome_msg(r: ShareAnalysis) -> str:
-    pct = r.coverage_pct
-    if pct > 100.1:
-        return (
-            '💰 "Save the Difference. Own It Together."\n'
-            f"Your combined household rent exceeds the JUTAKU EMI — the monthly "
-            f"surplus can go straight to savings, split {r.sharers:g} ways."
-        )
-    if pct >= 99.9:
-        return (
-            '🏠 "No Extra Burden. Just Ownership."\n'
-            "Your combined rent matches the JUTAKU EMI — no extra spend, just "
-            "an asset instead of rent receipts, shared by all."
-        )
-    return (
-        '🏡 "Pay a Little Extra. Own It Together."\n'
-        f"Chip in just the difference between your combined rent and the EMI — "
-        f"split {r.sharers:g} ways, it's manageable."
-    )
-
-
-def _finish_share(session: Session, rent_per_person: float, sharers: float,
-                  send: SendFn):
-    r = ShareAnalysis(rent_per_person, sharers)
+def _share_main_messages(session: Session, monthly_rent: float, send: SendFn):
+    r = RentAnalysis(monthly_rent)
+    per_person = round(r.rent_at_possession / 2)
 
     send(
         session.sender_id,
-        f"📈 By possession in May 2029, your combined household rent is projected "
-        f"to reach ₹{r.combined_at_possession:,.0f}/month.\n\n"
-        f"JUTAKU's starting EMI is ₹{r.emi:,.0f}/month — your combined rent "
-        f"covers {r.coverage_pct:.0f}% of that from Day 1.",
+        f"🤖 Imagine turning your shared rent into a step towards homeownership!\n"
+        f"Your projected monthly apartment rent by JUTAKU handover (May 2029): "
+        f"₹{r.rent_at_possession:,.0f}\n"
+        f"👤 Your monthly share: ₹{per_person:,}\n"
+        f"🤝 Your roommate's monthly share: ₹{per_person:,}\n"
+        f"🏠 Your 50% rent contribution can cover {r.coverage_pct:.1f}% of your "
+        f"first-year monthly EMI at JUTAKU.\n"
+        f"Over the 30-year loan tenure, your shared-rent contribution can cover "
+        f"{r.loan_coverage_pct:.1f}% of your total loan amount.\n"
+        f"Your roommate shares the rent. You move closer to owning your home!\n"
+        f"Considering 10% annual rental escalation and 7.6% home loan interest rate.",
     )
 
-    send(session.sender_id, _share_outcome_msg(r))
+    send(session.sender_id, "🤖 To know your loan eligibility DM CTC.")
 
-    send(
-        session.sender_id,
-        f"👤 Each person's share of the JUTAKU EMI: "
-        f"₹{r.per_person_emi:,.0f}/month.",
-    )
-
-    end_session(session.sender_id, session.account_id)
+    session.data["monthly_rent"] = monthly_rent
+    session.state = "awaiting_ctc_followup"
+    session.touch()
 
 
 def handle_share_reply(session: Session, text: str, numbers: list, send: SendFn):
     session.touch()
 
     if session.state == "awaiting_first_reply":
-        session.state = "awaiting_xy"
-        send(session.sender_id, _SHARE_ASK)
+        session.state = "awaiting_rent_amount"
+        send(session.sender_id, _SHARE_INITIAL)
         return
 
-    if session.state == "awaiting_xy":
-        pending = session.data.setdefault("numbers", [])
-        pending.extend(numbers)
-        if len(pending) >= 2:
-            x, y = pending[0], pending[1]
-            _finish_share(session, x, y, send)
-        elif len(pending) == 1:
-            send(session.sender_id, "Got it. And how many people are sharing?")
+    if session.state == "awaiting_rent_amount":
+        if numbers:
+            _share_main_messages(session, numbers[0], send)
         else:
-            send(session.sender_id, _SHARE_ASK)
+            send(session.sender_id, "🤖 Please send your total monthly rent as a number, e.g. 25000")
+        return
+
+    if session.state == "awaiting_ctc_followup":
+        if _is_site_visit(text):
+            send(session.sender_id, _SITE_VISIT_PROMPT)
+            session.state = "awaiting_site_visit"
+            session.touch()
+            return
+        if numbers:
+            _rent_ctc_reply(session, numbers[0], send)
+        else:
+            send(
+                session.sender_id,
+                "Reply with your annual CTC to check eligibility (e.g. 1200000), "
+                "or reply 'Site Visit' to book a property visit.",
+            )
+        return
+
+    if _handle_site_visit_states(session, text, send):
+        return
 
 
 def share_timeout_fallback(session: Session, send: SendFn):
     send(session.sender_id, _SHARE_TIMEOUT_NOTE)
-    _finish_share(session, DEFAULT_RENT, DEFAULT_SHARERS, send)
+    _share_main_messages(session, DEFAULT_RENT, send)
 
 
 # ====================================================================
@@ -455,7 +455,7 @@ TIMEOUT_HANDLERS: dict[str, Callable] = {
 # States where the bot is mid-qualification and needs the fallback to fire.
 _ACTIVE_WAIT_STATES = {
     "rent":  {"awaiting_first_reply", "awaiting_rent_amount"},
-    "share": {"awaiting_first_reply", "awaiting_xy"},
+    "share": {"awaiting_first_reply", "awaiting_rent_amount"},
 }
 
 # Optional follow-up states — cleaned up silently after an extended timeout.

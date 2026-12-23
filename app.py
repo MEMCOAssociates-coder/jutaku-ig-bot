@@ -88,7 +88,7 @@ def extract_numbers(text: str):
 # (whole-word boundary), case-insensitive. Add new flows here as new entries.
 _FLOW_TRIGGERS: list[tuple[str, re.Pattern]] = [
     ("rent",  re.compile(r"^\s*rent\b",        re.IGNORECASE)),
-    # ("share", re.compile(r"^\s*share\b",       re.IGNORECASE)),  # paused
+    ("share", re.compile(r"^\s*share\b",       re.IGNORECASE)),
     ("loan",  re.compile(r"^\s*(loan|ctc)\b",  re.IGNORECASE)),
 ]
 
