@@ -155,12 +155,9 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
         phone = crm.extract_phone(text)
         if phone:
             _name = session.data.get("sender_name", "Instagram DM")
-            booking_id = session.data.get("crm_booking_id")
-            if booking_id:
-                crm.update_booking_phone(
-                    booking_id, phone, session.flow, session.sender_id
-                )
-            elif "visit_date" in session.data and "visit_time" in session.data:
+            if "visit_date" in session.data and "visit_time" in session.data:
+                # Always create a fresh booking with the real phone so it
+                # appears in the CRM site visits section with the correct number.
                 crm.book_site_visit(
                     phone,
                     session.data["visit_date"],
