@@ -132,6 +132,15 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             send(session.sender_id, _BROCHURE_OFFER)
             session.data["visit_date"] = date_str
             session.data["visit_time"] = time_str
+            # Register immediately using sender_id as placeholder phone so the
+            # CRM always gets the booking even if the customer never replies.
+            crm.book_site_visit(
+                session.sender_id[-10:],
+                date_str,
+                time_str,
+                session.flow,
+                session.sender_id,
+            )
             session.state = "awaiting_contact"
             session.touch()
         else:
