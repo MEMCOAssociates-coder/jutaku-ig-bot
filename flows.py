@@ -134,12 +134,14 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             session.data["visit_time"] = time_str
             # Register immediately using sender_id as placeholder so the CRM
             # always gets the booking even if the customer never replies.
+            _name = session.data.get("sender_name", "Instagram DM")
             _result = crm.book_site_visit(
                 "XXXXXXXXXX",
                 date_str,
                 time_str,
                 session.flow,
                 session.sender_id,
+                name=_name,
             )
             session.data["crm_booking_id"] = _result.get("_booking_id")
             session.state = "awaiting_contact"
@@ -152,23 +154,24 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
     if session.state == "awaiting_contact":
         phone = crm.extract_phone(text)
         if phone:
+            _name = session.data.get("sender_name", "Instagram DM")
             booking_id = session.data.get("crm_booking_id")
             if booking_id:
-                # Update the existing placeholder booking with the real phone
                 crm.update_booking_phone(
                     booking_id, phone, session.flow, session.sender_id
                 )
             elif "visit_date" in session.data and "visit_time" in session.data:
-                # Placeholder booking failed earlier; try a fresh booking
                 crm.book_site_visit(
                     phone,
                     session.data["visit_date"],
                     session.data["visit_time"],
                     session.flow,
                     session.sender_id,
+                    name=_name,
                 )
             else:
-                crm.register_lead(phone, session.flow, session.sender_id)
+                crm.register_lead(phone, session.flow, session.sender_id,
+                                  name=_name)
         send(session.sender_id, _CONTACT_THANKS)
         end_session(session.sender_id, session.account_id)
         return True

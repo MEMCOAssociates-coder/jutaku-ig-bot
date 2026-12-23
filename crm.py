@@ -98,13 +98,13 @@ def _nearest_slot(requested: str, slots: list[str]) -> str:
 
 
 def register_lead(phone: str, flow: str, sender_id: str = "",
-                  visit_note: str = "") -> dict:
+                  visit_note: str = "", name: str = "Instagram DM") -> dict:
     """POST /api/leads/website — register a plain lead."""
     campaign = f"DM {flow.upper()}"
     if visit_note:
         campaign += f" | Visit: {visit_note}"
     payload = {
-        "name": "Instagram DM",
+        "name": name,
         "phone": phone,
         "formType": "contact_us",
         "site": "jutaku.life",
@@ -138,6 +138,7 @@ def book_site_visit(
     time_str: str,
     flow: str,
     sender_id: str = "",
+    name: str = "Instagram DM",
 ) -> dict:
     """POST /api/public/book-slot with the nearest available slot.
     Falls back to register_lead if no slots are available for that date.
@@ -153,14 +154,14 @@ def book_site_visit(
     if not slots:
         log.warning("CRM: no slots for %s — registering as lead", date_str)
         return register_lead(phone, flow, sender_id,
-                             visit_note=f"{date_str} {time_str}")
+                             visit_note=f"{date_str} {time_str}", name=name)
 
     slot = _nearest_slot(time_str, slots)
     if slot != time_str:
         log.info("CRM: requested %s not available, using nearest slot %s", time_str, slot)
 
     payload = {
-        "name": "Instagram DM",
+        "name": name,
         "phone": phone,
         "day_index": _day_index(visit_date),
         "slot_start": slot,
@@ -187,12 +188,12 @@ def book_site_visit(
         else:
             log.warning("CRM book-slot failed: %s — registering as lead", data)
             return register_lead(phone, flow, sender_id,
-                                 visit_note=f"{date_str} {time_str}")
+                                 visit_note=f"{date_str} {time_str}", name=name)
         return data
     except Exception as exc:
         log.error("CRM book_site_visit error: %s", exc)
         return register_lead(phone, flow, sender_id,
-                             visit_note=f"{date_str} {time_str}")
+                             visit_note=f"{date_str} {time_str}", name=name)
 
 
 def update_booking_phone(booking_id: str, real_phone: str,

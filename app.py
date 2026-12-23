@@ -279,6 +279,19 @@ def _route(account_id: str, sender_id: str, text: str, send):
             )
             return
         session = start_session(sender_id, flow, account_id)
+        # Fetch sender's display name from the Graph API for the CRM
+        try:
+            _nr = requests.get(
+                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{sender_id}",
+                params={"fields": "name", "access_token": token_for(account_id)},
+                timeout=5,
+            )
+            if _nr.ok:
+                _n = _nr.json().get("name", "")
+                if _n:
+                    session.data["sender_name"] = _n
+        except Exception:
+            pass
         disclose_once(session, send)
         if numbers:
             # They front-loaded the number(s) already — skip straight past
