@@ -30,6 +30,10 @@ DEFAULT_WAIT_MINUTES = 60
 DEFAULT_RENT         = 30_000
 DEFAULT_SHARERS      = 2
 
+# Filled by session_store.init() — called at app startup.
+_save_hook   = None
+_delete_hook = None
+
 # Regex to extract DD/MM/YY and HH:MM from a date-time reply.
 # Accepts /, |, -, . as date separators; optional "time" or "at" prefix before HH:MM.
 _DT_RE = re.compile(
@@ -54,6 +58,8 @@ class Session:
 
     def touch(self):
         self.last_update = time.time()
+        if _save_hook:
+            _save_hook(self)
 
 
 SESSIONS: dict[str, Session] = {}
@@ -67,11 +73,15 @@ def start_session(sender_id: str, flow: str, account_id: str = "") -> Session:
     s = Session(sender_id=sender_id, flow=flow, state="awaiting_first_reply",
                 account_id=account_id)
     SESSIONS[sender_id] = s
+    if _save_hook:
+        _save_hook(s)
     return s
 
 
 def end_session(sender_id: str, account_id: str = ""):
     SESSIONS.pop(sender_id, None)
+    if _delete_hook:
+        _delete_hook(sender_id)
 
 
 # ── Messaging helpers ─────────────────────────────────────────────────────────

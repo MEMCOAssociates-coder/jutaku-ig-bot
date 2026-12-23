@@ -31,6 +31,7 @@ from flask import Flask, request, jsonify
 from apscheduler.schedulers.background import BackgroundScheduler
 
 import flows
+import session_store
 import stats
 from flows import (
     SESSIONS,
@@ -335,6 +336,7 @@ scheduler.add_job(
     id="timeout_check",
 )
 scheduler.start()
+session_store.init()
 
 
 @app.route("/stats", methods=["GET"])
