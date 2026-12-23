@@ -251,11 +251,15 @@ def _route(account_id: str, sender_id: str, text: str, send):
     numbers = extract_numbers(text)
     session = get_session(sender_id, account_id)
 
+    # If the user sends a flow keyword at any point — even mid-session —
+    # end the old session and start fresh. This lets them type "Rent" or
+    # "Loan" at any time to restart from the beginning.
+    flow = detect_flow(text)
+    if session is not None and flow:
+        end_session(sender_id, account_id)
+        session = None
+
     if session is None:
-        # No one called /start_flow for this lead — they messaged in on
-        # their own. Figure out which flow they mean and start one,
-        # equivalent to the diagram's "Did they reply? -> Yes" branch.
-        flow = detect_flow(text)
         if not flow:
             send(
                 sender_id,
