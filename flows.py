@@ -30,8 +30,14 @@ DEFAULT_WAIT_MINUTES = 60
 DEFAULT_RENT         = 30_000
 DEFAULT_SHARERS      = 2
 
-# Regex to extract DD/MM/YY and HH:MM from a date-time reply
-_DT_RE = re.compile(r'(\d{1,2}/\d{1,2}/\d{2,4})\s+(\d{1,2}:\d{2})')
+# Regex to extract DD/MM/YY and HH:MM from a date-time reply.
+# Accepts /, |, -, . as date separators; optional "time" or "at" prefix before HH:MM.
+_DT_RE = re.compile(
+    r'(\d{1,2}[/|.\-]\d{1,2}[/|.\-]\d{2,4})'   # date: any separator
+    r'[\s,]+(?:time|at)?\s*'                      # optional "time"/"at" label
+    r'(\d{1,2}:\d{2})',                           # HH:MM
+    re.IGNORECASE,
+)
 
 
 # ── Session ───────────────────────────────────────────────────────────────────
@@ -127,7 +133,8 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
     if session.state == "awaiting_datetime":
         m = _DT_RE.search(text)
         if m:
-            date_str, time_str = m.group(1), m.group(2)
+            date_str = re.sub(r'[|.\-]', '/', m.group(1))
+            time_str = m.group(2)
             send(session.sender_id, _booking_confirmation(date_str, time_str))
             send(session.sender_id, _BROCHURE_OFFER)
             session.data["visit_date"] = date_str
