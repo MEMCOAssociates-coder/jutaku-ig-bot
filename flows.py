@@ -50,22 +50,22 @@ class Session:
         self.last_update = time.time()
 
 
-SESSIONS: dict[tuple, Session] = {}
+SESSIONS: dict[str, Session] = {}
 
 
 def get_session(sender_id: str, account_id: str = "") -> Optional[Session]:
-    return SESSIONS.get((account_id, sender_id))
+    return SESSIONS.get(sender_id)
 
 
 def start_session(sender_id: str, flow: str, account_id: str = "") -> Session:
     s = Session(sender_id=sender_id, flow=flow, state="awaiting_first_reply",
                 account_id=account_id)
-    SESSIONS[(account_id, sender_id)] = s
+    SESSIONS[sender_id] = s
     return s
 
 
 def end_session(sender_id: str, account_id: str = ""):
-    SESSIONS.pop((account_id, sender_id), None)
+    SESSIONS.pop(sender_id, None)
 
 
 # ── Messaging helpers ─────────────────────────────────────────────────────────
