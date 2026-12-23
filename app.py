@@ -283,6 +283,18 @@ def _route(account_id: str, sender_id: str, text: str, send):
             HANDLERS[flow](session, text, numbers, send)
         return
 
+    # Message has no numbers and is not a site-visit request — the user sent
+    # something like "Hi" or "Ok" mid-flow. Reset and show the generic intro.
+    if not numbers and not flows._is_site_visit(text):
+        end_session(sender_id, account_id)
+        send(
+            sender_id,
+            "🤖 You're chatting with the JUTAKU automated assistant, not a "
+            "person. Tell me if you want to know about *Rent* "
+            "or *Loan* eligibility, and I'll walk you through it.",
+        )
+        return
+
     disclose_once(session, send)
     HANDLERS[session.flow](session, text, numbers, send)
 
