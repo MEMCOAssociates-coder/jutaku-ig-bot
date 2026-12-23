@@ -88,7 +88,7 @@ def extract_numbers(text: str):
 # (whole-word boundary), case-insensitive. Add new flows here as new entries.
 _FLOW_TRIGGERS: list[tuple[str, re.Pattern]] = [
     ("rent",  re.compile(r"^\s*rent\b",        re.IGNORECASE)),
-    ("share", re.compile(r"^\s*share\b",       re.IGNORECASE)),
+    # ("share", re.compile(r"^\s*share\b",       re.IGNORECASE)),  # paused
     ("loan",  re.compile(r"^\s*(loan|ctc)\b",  re.IGNORECASE)),
 ]
 
@@ -155,8 +155,8 @@ def start_flow():
     body = request.get_json(silent=True) or {}
     sender_id = body.get("sender_id")
     flow = body.get("flow")
-    if not sender_id or flow not in ("rent", "share", "loan"):
-        return jsonify(error="sender_id and flow ('rent'|'share'|'loan') required"), 400
+    if not sender_id or flow not in ("rent", "loan"):
+        return jsonify(error="sender_id and flow ('rent'|'loan') required"), 400
     account_id = str(body.get("account") or default_account())
     if len(PAGE_TOKENS) > 1 and account_id not in PAGE_TOKENS:
         return jsonify(error="account required — one of: " + ", ".join(PAGE_TOKENS)), 400
@@ -260,7 +260,7 @@ def _route(account_id: str, sender_id: str, text: str, send):
             send(
                 sender_id,
                 "🤖 You're chatting with the JUTAKU automated assistant, not a "
-                "person. Tell me if you want to know about *Rent*, *Share*, "
+                "person. Tell me if you want to know about *Rent* "
                 "or *Loan* eligibility, and I'll walk you through it.",
             )
             return
