@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+import crm
 from calculator import (
     RentAnalysis,
     CtcEligibilityCheck,
@@ -129,6 +130,8 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             date_str, time_str = m.group(1), m.group(2)
             send(session.sender_id, _booking_confirmation(date_str, time_str))
             send(session.sender_id, _BROCHURE_OFFER)
+            session.data["visit_date"] = date_str
+            session.data["visit_time"] = time_str
             session.state = "awaiting_contact"
             session.touch()
         else:
@@ -137,6 +140,18 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
         return True
 
     if session.state == "awaiting_contact":
+        phone = crm.extract_phone(text)
+        if phone:
+            if "visit_date" in session.data and "visit_time" in session.data:
+                crm.book_site_visit(
+                    phone,
+                    session.data["visit_date"],
+                    session.data["visit_time"],
+                    session.flow,
+                    session.sender_id,
+                )
+            else:
+                crm.register_lead(phone, session.flow, session.sender_id)
         send(session.sender_id, _CONTACT_THANKS)
         end_session(session.sender_id, session.account_id)
         return True
