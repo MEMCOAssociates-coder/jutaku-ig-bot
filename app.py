@@ -251,21 +251,23 @@ def _route(account_id: str, sender_id: str, text: str, send):
     numbers = extract_numbers(text)
     session = get_session(sender_id, account_id)
 
-    # If the user sends a flow keyword mid-session, reset — EXCEPT when the
-    # keyword is a natural continuation of the current follow-up state:
-    #   "Ctc"/"Loan" while in rent-flow's awaiting_ctc_followup
-    #   "Rent"       while in loan-flow's awaiting_rent_followup
-    # In those cases the bot already told them to send that keyword, so we
-    # let the existing handler deal with it.
     flow = detect_flow(text)
-    if session is not None and flow:
-        is_natural_followup = (
+
+    # "Ctc"/"Loan" while in rent-flow's awaiting_ctc_followup, or
+    # "Rent" while in loan-flow's awaiting_rent_followup:
+    # the bot told the customer to send that keyword, so keep the session
+    # and let the existing handler respond (it will ask for the number).
+    is_natural_followup = (
+        session is not None and flow is not None and (
             (flow == "loan" and session.state == "awaiting_ctc_followup") or
             (flow == "rent" and session.state == "awaiting_rent_followup")
         )
-        if not is_natural_followup:
-            end_session(sender_id, account_id)
-            session = None
+    )
+
+    # Flow keyword mid-session → reset, unless it's a natural follow-up.
+    if session is not None and flow and not is_natural_followup:
+        end_session(sender_id, account_id)
+        session = None
 
     if session is None:
         if not flow:
@@ -291,9 +293,8 @@ def _route(account_id: str, sender_id: str, text: str, send):
             HANDLERS[flow](session, text, numbers, send)
         return
 
-    # Message has no numbers and is not a site-visit request — the user sent
-    # something like "Hi" or "Ok" mid-flow. Reset and show the generic intro.
-    if not numbers and not flows._is_site_visit(text):
+    # Non-number, non-site-visit, non-natural-followup mid-session → generic intro.
+    if not numbers and not flows._is_site_visit(text) and not is_natural_followup:
         end_session(sender_id, account_id)
         send(
             sender_id,
