@@ -174,7 +174,11 @@ def book_site_visit(
         )
         data = resp.json()
         if data.get("ok"):
-            log.info("CRM: site visit booked for phone %s slot %s", phone, slot)
+            booking_id = (data.get("id") or data.get("_id")
+                          or data.get("booking_id") or data.get("visitId"))
+            log.info("CRM: site visit booked for phone %s slot %s id=%s",
+                     phone, slot, booking_id)
+            data["_booking_id"] = booking_id  # normalised key for caller
         else:
             log.warning("CRM book-slot failed: %s — registering as lead", data)
             return register_lead(phone, flow, sender_id,
@@ -184,3 +188,30 @@ def book_site_visit(
         log.error("CRM book_site_visit error: %s", exc)
         return register_lead(phone, flow, sender_id,
                              visit_note=f"{date_str} {time_str}")
+
+
+def update_booking_phone(booking_id: str, real_phone: str,
+                         flow: str, sender_id: str = "") -> dict:
+    """PATCH the existing booking to replace the placeholder phone with the real one.
+    Falls back to register_lead if the CRM has no PATCH endpoint.
+    """
+    try:
+        resp = requests.patch(
+            f"{CRM_BASE}/api/public/book-slot/{booking_id}",
+            json={"phone": real_phone, "name": "Instagram DM"},
+            timeout=_TIMEOUT,
+        )
+        if resp.status_code in (200, 204):
+            try:
+                data = resp.json()
+            except Exception:
+                data = {"ok": True}
+            log.info("CRM: booking %s updated with real phone %s", booking_id, real_phone)
+            return data
+        # PATCH not supported — fall through to lead registration
+        log.warning("CRM PATCH booking returned %s, registering as lead instead",
+                    resp.status_code)
+    except Exception as exc:
+        log.error("CRM update_booking_phone error: %s", exc)
+
+    return register_lead(real_phone, flow, sender_id)
