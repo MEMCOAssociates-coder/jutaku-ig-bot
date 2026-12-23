@@ -90,6 +90,13 @@ _BROCHURE_OFFER = (
     "for our sales team to send across our Brochure and other Details of the project"
 )
 
+_CONTACT_THANKS = (
+    "🤖 Thank you for sharing your contact number!\n\n"
+    "Our sales team will reach out to you shortly to assist you with JUTAKU "
+    "and share the project details.\n\n"
+    "We look forward to connecting with you!"
+)
+
 
 def _booking_confirmation(date_str: str, time_str: str) -> str:
     return (
@@ -123,10 +130,16 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             date_str, time_str = m.group(1), m.group(2)
             send(session.sender_id, _booking_confirmation(date_str, time_str))
             send(session.sender_id, _BROCHURE_OFFER)
-            end_session(session.sender_id, session.account_id)
+            session.state = "awaiting_contact"
+            session.touch()
         else:
             send(session.sender_id, _DATETIME_ASK)
             session.touch()
+        return True
+
+    if session.state == "awaiting_contact":
+        send(session.sender_id, _CONTACT_THANKS)
+        end_session(session.sender_id, session.account_id)
         return True
 
     return False
@@ -451,6 +464,7 @@ _FOLLOWUP_STATES = {
     "awaiting_rent_followup",
     "awaiting_site_visit",
     "awaiting_datetime",
+    "awaiting_contact",
 }
 
 

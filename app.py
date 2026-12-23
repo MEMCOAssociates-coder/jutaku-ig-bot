@@ -294,7 +294,9 @@ def _route(account_id: str, sender_id: str, text: str, send):
         return
 
     # Non-number, non-site-visit, non-natural-followup mid-session → generic intro.
-    if not numbers and not flows._is_site_visit(text) and not is_natural_followup:
+    # Also allow awaiting_contact through — customer may send text alongside number.
+    if (not numbers and not flows._is_site_visit(text) and not is_natural_followup
+            and (session.state if session else None) != "awaiting_contact"):
         end_session(sender_id, account_id)
         send(
             sender_id,
