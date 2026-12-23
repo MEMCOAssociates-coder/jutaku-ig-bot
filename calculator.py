@@ -13,7 +13,8 @@ from datetime import date
 
 # ── Private constants ────────────────────────────────────────────────────────
 
-_REQUIRED_LOAN      = 5_478_400      # 80% of ₹68,48,000 (20% DP plan)
+_UNIT_COST          = 6_848_000      # ₹68,48,000 — B17
+_REQUIRED_LOAN      = 5_478_400      # 80% of ₹68,48,000 (20% DP plan) — B24/B25
 
 _RATE_LOAN          = 0.071          # 7.1% p.a.  — DM LOAN / eligibility
 _RATE_RENT          = 0.076          # 7.6% p.a.  — DM RENT EMI comparison
@@ -59,34 +60,32 @@ def _rent_till_possession(monthly_rent: float) -> float:
     return round(total)
 
 
-def _excess_over_rent_post_possession(monthly_rent: float) -> list:
+def _h21_h22(monthly_rent: float) -> tuple:
     """
-    I30:I59 — 30 period totals of (EMI - rent) × months_in_period.
-    Year 1 = 6 months (June–Nov 2029), years 2–30 = 12 months each.
-    Hike cycles count from today (abs month), not from possession.
-    Negative = period where rent paid exceeds EMI paid.
+    H21 (2B4) = (1 + SUMIF(I30:I59,"<0") / H60) × 100
+    H22 (2B5) = H21 × B24/B17
+
+    I30:I59 uses F-H convention (Rent_total − EMI_total per period).
+    Negative only in year 1 when EMI > rent; positive from year 2 onward.
+    H60 = SUM(H30:H59) = total EMI paid over all 30 periods.
     """
     m_to_possession = _months_to_possession()
-    result = []
+    sum_neg = 0.0
+    total_emi = 0.0
     months_elapsed = 0
     for yr in range(30):
         months_in_period = 6 if yr == 0 else 12
         abs_month = m_to_possession + months_elapsed
         hike_cycles = abs_month // _HIKE_CYCLE_MONTHS
         rent_snapshot = monthly_rent * (1 + _HIKE_RATE) ** hike_cycles
-        result.append(months_in_period * (_EMI_RENT - rent_snapshot))
+        excess = months_in_period * rent_snapshot - months_in_period * _EMI_RENT  # F-H
+        if excess < 0:
+            sum_neg += excess
+        total_emi += months_in_period * _EMI_RENT
         months_elapsed += months_in_period
-    return result
-
-
-def _loan_coverage_from_excel(monthly_rent: float) -> float:
-    """
-    2B4: =SUMIF(I30:I59,"<0") / (EMI × 12 × 30) × 100
-    """
-    excesses = _excess_over_rent_post_possession(monthly_rent)
-    sum_neg = sum(x for x in excesses if x < 0)
-    total_loan_payments = _EMI_RENT * 12 * _TENURE_YEARS
-    return round(abs(sum_neg) / total_loan_payments * 100, 1)
+    h21 = round((1 + sum_neg / total_emi) * 100, 1)
+    h22 = round(h21 * _REQUIRED_LOAN / _UNIT_COST, 1)
+    return h21, h22
 
 
 def _breakeven_year(monthly_rent: float, flow: str) -> int:
@@ -135,10 +134,8 @@ class RentAnalysis:
             if self.coverage_pct < 100
             else None
         )
-        # 2B4: sum of negatives in I30:I59 / (EMI × 12 × 30) × 100
-        self.loan_coverage_pct = _loan_coverage_from_excel(monthly_rent)
-        # 2B5 = 80 × 2B4 (as a decimal fraction)
-        self.home_ownership_pct = round(80 * self.loan_coverage_pct / 100, 1)
+        # H21=(1+SUMIF(I30:I59,"<0")/H60)×100, H22=H21×B24/B17
+        self.loan_coverage_pct, self.home_ownership_pct = _h21_h22(monthly_rent)
 
 
 class CtcEligibilityCheck:
