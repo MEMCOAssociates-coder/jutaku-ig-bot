@@ -100,9 +100,10 @@ def _booking_confirmation(date_str: str, time_str: str) -> str:
     )
 
 
+_SITE_VISIT_RE = re.compile(r"\bsite\s*visit\b", re.IGNORECASE)
+
 def _is_site_visit(text: str) -> bool:
-    t = text.lower()
-    return "site" in t or "visit" in t
+    return bool(_SITE_VISIT_RE.search(text))
 
 
 def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool:

@@ -84,14 +84,19 @@ def extract_numbers(text: str):
     return [float(n.replace(",", "")) for n in NUMBER_RE.findall(text)]
 
 
-def detect_flow(text: str):
-    t = text.lower()
-    if "rent" in t:
-        return "rent"
-    if "share" in t:
-        return "share"
-    if "loan" in t or "ctc" in t:
-        return "loan"
+# Each flow is triggered only when the message STARTS WITH its keyword
+# (whole-word boundary), case-insensitive. Add new flows here as new entries.
+_FLOW_TRIGGERS: list[tuple[str, re.Pattern]] = [
+    ("rent",  re.compile(r"^\s*rent\b",        re.IGNORECASE)),
+    ("share", re.compile(r"^\s*share\b",       re.IGNORECASE)),
+    ("loan",  re.compile(r"^\s*(loan|ctc)\b",  re.IGNORECASE)),
+]
+
+
+def detect_flow(text: str) -> str | None:
+    for flow, pattern in _FLOW_TRIGGERS:
+        if pattern.match(text):
+            return flow
     return None
 
 
