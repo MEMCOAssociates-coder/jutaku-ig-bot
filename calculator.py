@@ -61,22 +61,27 @@ def _rent_till_possession(monthly_rent: float) -> float:
 
 def _excess_over_rent_post_possession(monthly_rent: float) -> list:
     """
-    I30:I59 — 30 yearly values of (EMI - monthly_rent) after possession.
-    Negative values = years where rent exceeds EMI.
+    I30:I59 — 30 period totals of (EMI - rent) × months_in_period.
+    Year 1 = 6 months (June–Nov 2029), years 2–30 = 12 months each.
+    Hike cycles count from today (abs month), not from possession.
+    Negative = period where rent paid exceeds EMI paid.
     """
-    rent_base = _rent_at_possession(monthly_rent)
+    m_to_possession = _months_to_possession()
     result = []
+    months_elapsed = 0
     for yr in range(30):
-        hike_cycles = (yr * 12) // _HIKE_CYCLE_MONTHS
-        rent_at_yr = rent_base * (1 + _HIKE_RATE) ** hike_cycles
-        result.append(_EMI_RENT - rent_at_yr)
+        months_in_period = 6 if yr == 0 else 12
+        abs_month = m_to_possession + months_elapsed
+        hike_cycles = abs_month // _HIKE_CYCLE_MONTHS
+        rent_snapshot = monthly_rent * (1 + _HIKE_RATE) ** hike_cycles
+        result.append(months_in_period * (_EMI_RENT - rent_snapshot))
+        months_elapsed += months_in_period
     return result
 
 
 def _loan_coverage_from_excel(monthly_rent: float) -> float:
     """
-    2B4: (sum of negatives in I30:I59) / (monthly_EMI × 12 × 30) × 100
-    Negatives in I30:I59 are years where rent > EMI.
+    2B4: =SUMIF(I30:I59,"<0") / (EMI × 12 × 30) × 100
     """
     excesses = _excess_over_rent_post_possession(monthly_rent)
     sum_neg = sum(x for x in excesses if x < 0)
