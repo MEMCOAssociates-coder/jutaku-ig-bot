@@ -96,7 +96,7 @@ def _booking_confirmation(date_str: str, time_str: str) -> str:
         f"🤖 Thank you for your Confirmation and your site visit has been booked for "
         f"{date_str} At {time_str}. Looking Forward to see you soon and our sales team "
         f"will more than happy to assist you. You can reach our sales team members "
-        f"anytime from morning 10AM TO 6PM On the following numbers.\n+91 **********"
+        f"anytime from morning 10AM TO 6PM On the following numbers.\n+91-9187224980"
     )
 
 
