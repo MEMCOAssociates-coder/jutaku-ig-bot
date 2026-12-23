@@ -59,6 +59,31 @@ def _rent_till_possession(monthly_rent: float) -> float:
     return round(total)
 
 
+def _excess_over_rent_post_possession(monthly_rent: float) -> list:
+    """
+    I30:I59 — 30 yearly values of (EMI - monthly_rent) after possession.
+    Negative values = years where rent exceeds EMI.
+    """
+    rent_base = _rent_at_possession(monthly_rent)
+    result = []
+    for yr in range(30):
+        hike_cycles = (yr * 12) // _HIKE_CYCLE_MONTHS
+        rent_at_yr = rent_base * (1 + _HIKE_RATE) ** hike_cycles
+        result.append(_EMI_RENT - rent_at_yr)
+    return result
+
+
+def _loan_coverage_from_excel(monthly_rent: float) -> float:
+    """
+    2B4: (sum of negatives in I30:I59) / (monthly_EMI × 12 × 30) × 100
+    Negatives in I30:I59 are years where rent > EMI.
+    """
+    excesses = _excess_over_rent_post_possession(monthly_rent)
+    sum_neg = sum(x for x in excesses if x < 0)
+    total_loan_payments = _EMI_RENT * 12 * _TENURE_YEARS
+    return round(abs(sum_neg) / total_loan_payments * 100, 1)
+
+
 def _breakeven_year(monthly_rent: float, flow: str) -> int:
     """Year after possession (1-indexed) when projected rent overtakes the EMI."""
     emi = _EMI_RENT if flow == "RENT" else _EMI_LOAN
@@ -105,11 +130,10 @@ class RentAnalysis:
             if self.coverage_pct < 100
             else None
         )
-        # 2B4: annual rent at possession as % of required loan (decimal → × 100 for display)
-        _loan_cov_decimal = self.rent_at_possession * 12 / _REQUIRED_LOAN
-        self.loan_coverage_pct = round(_loan_cov_decimal * 100, 1)
-        # 2B5 = 80 × 2B4 (where 2B4 is the decimal fraction)
-        self.home_ownership_pct = round(80 * _loan_cov_decimal, 1)
+        # 2B4: sum of negatives in I30:I59 / (EMI × 12 × 30) × 100
+        self.loan_coverage_pct = _loan_coverage_from_excel(monthly_rent)
+        # 2B5 = 80 × 2B4 (as a decimal fraction)
+        self.home_ownership_pct = round(80 * self.loan_coverage_pct / 100, 1)
 
 
 class CtcEligibilityCheck:
