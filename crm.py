@@ -45,8 +45,59 @@ def _day_index(visit_date: date) -> int:
     return (visit_date - _SLOT_BASE).days + 1
 
 
-def register_lead(phone: str, flow: str, sender_id: str = "") -> dict:
+def _time_to_mins(t: str) -> int:
+    h, m = map(int, t.split(":"))
+    return h * 60 + m
+
+
+def _available_slots(visit_date: date) -> list[str]:
+    """Return non-full slot_start times for visit_date, or [] on error."""
+    date_iso = visit_date.strftime("%Y-%m-%d")
+    try:
+        resp = requests.get(
+            f"{CRM_BASE}/api/public/visit-slots",
+            params={"from": date_iso, "to": date_iso},
+            timeout=_TIMEOUT,
+        )
+        data = resp.json()
+        slots = []
+        for day in data.get("days", []):
+            for s in day.get("slots", []):
+                if not s.get("is_full", False) and s.get("available", 0) > 0:
+                    slots.append(s["slot_start"])
+        if not slots:
+            # Also try slot-availability endpoint as fallback
+            resp2 = requests.get(
+                f"{CRM_BASE}/api/public/slot-availability",
+                timeout=_TIMEOUT,
+            )
+            data2 = resp2.json()
+            target_idx = _day_index(visit_date)
+            for day in data2.get("days", []):
+                if day.get("day_index") == target_idx:
+                    for s in day.get("slots", []):
+                        if not s.get("is_full", False):
+                            slots.append(s["slot_start"])
+        return slots
+    except Exception as exc:
+        log.error("CRM _available_slots error: %s", exc)
+        return []
+
+
+def _nearest_slot(requested: str, slots: list[str]) -> str:
+    """Return the available slot closest in time to the requested HH:MM."""
+    if requested in slots:
+        return requested
+    req_mins = _time_to_mins(requested)
+    return min(slots, key=lambda s: abs(_time_to_mins(s) - req_mins))
+
+
+def register_lead(phone: str, flow: str, sender_id: str = "",
+                  visit_note: str = "") -> dict:
     """POST /api/leads/website — register a plain lead."""
+    campaign = f"DM {flow.upper()}"
+    if visit_note:
+        campaign += f" | Visit: {visit_note}"
     payload = {
         "name": "Instagram DM",
         "phone": phone,
@@ -54,7 +105,7 @@ def register_lead(phone: str, flow: str, sender_id: str = "") -> dict:
         "site": "jutaku.life",
         "utmSource": "instagram",
         "utmMedium": "organic",
-        "utmCampaign": f"DM {flow.upper()}",
+        "utmCampaign": campaign,
         "visitorId": sender_id or phone,
     }
     try:
@@ -68,6 +119,8 @@ def register_lead(phone: str, flow: str, sender_id: str = "") -> dict:
             log.info("CRM: lead already exists for phone %s", phone)
         elif not data.get("success"):
             log.warning("CRM lead failed: %s", data)
+        else:
+            log.info("CRM: lead registered for phone %s", phone)
         return data
     except Exception as exc:
         log.error("CRM register_lead error: %s", exc)
@@ -81,17 +134,31 @@ def book_site_visit(
     flow: str,
     sender_id: str = "",
 ) -> dict:
-    """POST /api/public/book-slot — book a site visit."""
+    """POST /api/public/book-slot with the nearest available slot.
+    Falls back to register_lead if no slots are available for that date.
+    """
     visit_date = _parse_visit_date(date_str)
     if visit_date is None:
         log.error("CRM book_site_visit: cannot parse date %r", date_str)
-        return {"ok": False, "reason": "invalid_date"}
+        return register_lead(phone, flow, sender_id,
+                             visit_note=f"{date_str} {time_str}")
+
+    # Find the nearest available slot to what the customer requested
+    slots = _available_slots(visit_date)
+    if not slots:
+        log.warning("CRM: no slots for %s — registering as lead", date_str)
+        return register_lead(phone, flow, sender_id,
+                             visit_note=f"{date_str} {time_str}")
+
+    slot = _nearest_slot(time_str, slots)
+    if slot != time_str:
+        log.info("CRM: requested %s not available, using nearest slot %s", time_str, slot)
 
     payload = {
         "name": "Instagram DM",
         "phone": phone,
         "day_index": _day_index(visit_date),
-        "slot_start": time_str,
+        "slot_start": slot,
         "guests": 1,
         "utm_source": "instagram",
         "utm_medium": "organic",
@@ -106,9 +173,14 @@ def book_site_visit(
             timeout=_TIMEOUT,
         )
         data = resp.json()
-        if not data.get("ok"):
-            log.warning("CRM book-slot failed: %s", data)
+        if data.get("ok"):
+            log.info("CRM: site visit booked for phone %s slot %s", phone, slot)
+        else:
+            log.warning("CRM book-slot failed: %s — registering as lead", data)
+            return register_lead(phone, flow, sender_id,
+                                 visit_note=f"{date_str} {time_str}")
         return data
     except Exception as exc:
         log.error("CRM book_site_visit error: %s", exc)
-        return {"ok": False, "reason": str(exc)}
+        return register_lead(phone, flow, sender_id,
+                             visit_note=f"{date_str} {time_str}")
