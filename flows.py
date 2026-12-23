@@ -135,7 +135,7 @@ def _handle_site_visit_states(session: Session, text: str, send: SendFn) -> bool
             # Register immediately using sender_id as placeholder so the CRM
             # always gets the booking even if the customer never replies.
             _result = crm.book_site_visit(
-                session.sender_id[-10:],
+                "XXXXXXXXXX",
                 date_str,
                 time_str,
                 session.flow,
